@@ -1,0 +1,5 @@
+Team: Hackcelerate
+Case:  Helbling
+Project title: TrueVoice
+Slogan: Know, Recall, Delight
+TrueVoice is an intelligent voice interface designed to operate reliably in noisy, real-world environments while offering instant personalization and contextual understanding. In spaces like offices or public venues, traditional voice assistants often struggle with background noise, high latency, and a lack of meaningful interaction. TrueVoice addresses these limitations by combining cutting-edge speech processing with real-time personality detection and multi-user support. Within seconds, it adapts to individual users, accurately identifies personality traits from speech, and responds using a powerful language model with remarkably low latency. Privacy is a core principle of the system, with all facial recognition and speech processing handled locally, ensuring GDPR compliance and full user control. Whether integrated into a robot like Temi or deployed in other dynamic environments, TrueVoice transforms voice interaction into a fast, personal, and privacy-conscious experience.

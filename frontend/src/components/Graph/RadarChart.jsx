@@ -1,9 +1,10 @@
 import Chart from "react-apexcharts";
 import PropTypes from "prop-types";
-import { useEffect, useState } from "react";
+import {useEffect, useState} from "react";
 import './Chart.css';
 
-const RadarChart = ({ data }) => {
+const RadarChart = ({data}) => {
+    console.log(data)
     const [options, setOptions] = useState({});
     const [series, setSeries] = useState([]);
 
@@ -12,8 +13,10 @@ const RadarChart = ({ data }) => {
         let values = [];
 
         for (let key in data) {
-            keys.push(key.toUpperCase());
-            values.push(data[key]);
+            if (key !== 'name' && key !== 'text') {
+                keys.push(key.toUpperCase());
+                values.push(data[key]);
+            }
         }
 
         setSeries([

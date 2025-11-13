@@ -15,6 +15,7 @@ import cv2
 import mediapipe as mp
 import numpy as np
 import pandas as pd
+import pyttsx3
 import simple_websocket
 import spacy
 import torch
@@ -30,7 +31,6 @@ from sqlalchemy import Column, Integer, Numeric, String, Text, create_engine
 from sqlalchemy.orm import declarative_base, sessionmaker
 from transformers import pipeline
 from transformers.utils import is_flash_attn_2_available
-import pyttsx3
 
 cv2.ocl.setUseOpenCL(True)
 
@@ -45,7 +45,7 @@ sessions = {}
 clients: set[simple_websocket.ws.Server] = set()
 DB_PATH = os.path.join(os.path.dirname(__file__), "memories.sqlite")
 
-log = logging.getLogger('werkzeug')
+log = logging.getLogger("werkzeug")
 log.setLevel(logging.ERROR)
 
 
@@ -162,9 +162,8 @@ def get_face_identity(face_embedding, threshold=0.6):
 
 
 # ----------------------- Face Recognition Loop (Active Speaker Logic) -----------------------
-def face_recognition_loop():
-    global current_speaker
-    global preferences
+def face_recognition_loop(stop_event):
+    global current_speaker, preferences
     cap = cv2.VideoCapture(0)
     cap.set(cv2.CAP_PROP_FPS, 30)
 
@@ -172,45 +171,73 @@ def face_recognition_loop():
         print("[ERROR] Camera not accessible.")
         return
 
-    while current_speaker is None:
+    # Dictionary to store previous lip distances keyed by face index
+    prev_lip = {}
+
+    while not stop_event.is_set():
         ret, frame = cap.read()
         if not ret:
             break
 
-        # Resize frame for faster face mesh detection
         scale_factor = 0.5
         small_frame = cv2.resize(frame, (0, 0), fx=scale_factor, fy=scale_factor)
         rgb_small_frame = cv2.cvtColor(small_frame, cv2.COLOR_BGR2RGB)
 
         face_rec_results = face_recognizer.get(frame)
         results = face_mesh.process(rgb_small_frame)
-        if face_rec_results:
-            for face in face_rec_results:
-                min_distance = float("inf")
-                if results.multi_face_landmarks:
-                    for face_id, face_landmarks in enumerate(results.multi_face_landmarks):
-                        nose = face_landmarks.landmark[1]
-                        landmark_center = np.array(
-                            [nose.x * frame.shape[1] * scale_factor, nose.y * frame.shape[0] * scale_factor]
-                        )
-                        face_center = np.array([face.bbox[0] + face.bbox[2] / 2, face.bbox[1] + face.bbox[3] / 2])
-                        distance = np.linalg.norm(face_center - landmark_center)
-                        if distance < min_distance:
-                            min_distance = distance
-                        lip_distance = calculate_lip_distance(face_landmarks.landmark)
-                        if face_id not in previous_lip_distance:
-                            previous_lip_distance[face_id] = lip_distance
-                            speaking_status[face_id] = False
-                            last_speaking_time[face_id] = time.time()
-                        movement = abs(lip_distance - previous_lip_distance[face_id])
-                        is_speaking = movement > lip_movement_threshold
-                        if is_speaking:
-                            detected_identity = get_face_identity(face.normed_embedding)
-                            if detected_identity is not None:
-                                current_speaker = detected_identity
-                                print("Detected identity:", current_speaker)
-                                preferences = fetch_user_data()
-                                break
+        if not face_rec_results or not results.multi_face_landmarks:
+            continue
+
+        # Precompute mediapipe nose coordinates (vectorized)
+        nose_coords = []
+        for landmarks in results.multi_face_landmarks:
+            nose = landmarks.landmark[1]
+            # Scale normalized coordinates back to frame dimensions (after scale_factor)
+            x = nose.x * frame.shape[1] * scale_factor
+            y = nose.y * frame.shape[0] * scale_factor
+            nose_coords.append(np.array([x, y]))
+        nose_coords = np.array(nose_coords)  # Shape: (n, 2)
+
+        # Dictionary to hold candidates: {identity: (movement_magnitude, face_object)}
+        candidates = {}
+
+        # Process each insightface detection and use vectorized distance calculation
+        for idx, face in enumerate(face_rec_results):
+            x, y, w, h = face.bbox  # Assuming bbox returns (x, y, width, height)
+            face_center = np.array([x + w / 2, y + h / 2])
+
+            # Compute distances between the face center and all mediapipe nose coordinates
+            if nose_coords.size == 0:
+                continue
+            distances = np.linalg.norm(nose_coords - face_center, axis=1)
+            best_idx = np.argmin(distances)
+            best_landmarks = results.multi_face_landmarks[best_idx]
+
+            # Calculate lip movement using the best matching landmarks
+            lip_distance = calculate_lip_distance(best_landmarks.landmark)
+            face_key = idx
+            previous_distance = prev_lip.get(face_key, lip_distance)
+            movement = abs(lip_distance - previous_distance)
+            prev_lip[face_key] = lip_distance
+
+            if movement > lip_movement_threshold:
+                identity = get_face_identity(face.normed_embedding)
+                if identity is not None:
+                    # Only store the candidate if its movement is stronger than any previously seen for that identity
+                    if identity not in candidates or movement > candidates[identity][0]:
+                        candidates[identity] = (movement, face)
+
+        # Choose the candidate with the highest lip movement magnitude, if any
+        if candidates:
+            chosen_identity = max(candidates.items(), key=lambda item: item[1][0])[0]
+            if current_speaker != chosen_identity:
+                current_speaker = chosen_identity
+                print("Detected identity:", current_speaker)
+                preferences = fetch_user_data()
+
+        # Minimal sleep to reduce CPU usage without compromising responsiveness
+        # time.sleep(0.03)
+
     cap.release()
 
 
@@ -240,12 +267,6 @@ def transcribe_whisper(audio_recording: bytes, pipe):
         return_timestamps=False,
     )
     transcription = outputs["text"]
-
-    # Faster Whisper Speech to Text
-    # model = WhisperModel(model_size, device=device, compute_type="int8")
-    # segments, info = model.transcribe(audio_file, beam_size=5)
-    # segments = list(segments)
-    # transcription = [segment.text for segment in segments]
 
     print(f"Transcription segments: {transcription}")
     return transcription
@@ -307,14 +328,17 @@ def websocket(ws):
 
 @app.route("/chats/<chat_session_id>/sessions", methods=["POST"])
 def open_session(chat_session_id):
-    face_thread = threading.Thread(target=face_recognition_loop, daemon=True)
-    face_thread.start()
+    global current_speaker
+    print("=========OPEN SESSION")
     session_id = str(uuid.uuid4())
     body = request.get_json()
     if "language" not in body:
         return jsonify({"error": "Language not specified"}), 400
     # Start the face recognition thread (which prints active speakers)
+    current_speaker = None
     stop_event = threading.Event()
+    face_thread = threading.Thread(target=face_recognition_loop, args=(stop_event,), daemon=True)
+    face_thread.start()
     sessions[session_id] = {
         "audio_buffer": None,
         "chatSessionId": chat_session_id,
@@ -341,30 +365,50 @@ def upload_audio_chunk(chat_session_id, session_id):
 
 def speak_greeting(speaker):
     """Runs text-to-speech in a separate thread."""
+
     GREETINGS = [
         "Give me a sec to think about that.",
         "Let me process that real quick.",
-        "That's a good one! Thinking...",
+        "That's a good one! Let me think...",
+        "Hmmm, give me a moment to think about it",
         "Just a moment, I'm working on it.",
         "Let me figure this out for you.",
         "Hold on, I'll get right back to you.",
         "One moment while I put this together.",
+        "Let me take a quick look at that.",
+        "Thinking hard on this one!",
+        "Let me give this some thought.",
+        "I'll need a second to sort this out.",
+        "Just a moment while I analyze this.",
+        "Let me put my thinking cap on!",
     ]
 
     if speaker:
         text = f"Hello {speaker}. {random.choice(GREETINGS)}"
     else:
         text = "Sorry, I couldn't recognize you. Give me a moment to process that."
-
     speak(text)
+
+
+def de_emojify(text):
+    regrex_pattern = re.compile(
+        pattern="["
+                "\U0001f600-\U0001f64f"  # emoticons
+                "\U0001f300-\U0001f5ff"  # symbols & pictographs
+                "\U0001f680-\U0001f6ff"  # transport & map symbols
+                "\U0001f1e0-\U0001f1ff"  # flags (iOS)
+                "]+",
+        flags=re.UNICODE,
+    )
+    return regrex_pattern.sub(r"", text)
 
 
 def speak(text):
     # Text to speech based on the response content
     engine = pyttsx3.init()  # Object creation
-    engine.setProperty('rate', 190)
-    engine.setProperty('volume', 0.8)
-    engine.setProperty('voice', 'com.apple.voice.compact.en-GB.Daniel')
+    engine.setProperty("rate", 190)
+    engine.setProperty("volume", 0.8)
+    engine.setProperty("voice", "com.apple.voice.compact.en-GB.Daniel")
 
     if engine._inLoop:
         engine.endLoop()
@@ -412,12 +456,14 @@ def close_session(chat_session_id, session_id):
         df = pd.DataFrame({"r": predictions, "traits": ["EXT", "NEU", "AGR", "CON", "OPN"]})
         print("Preferences: ", preferences)
         message_content = (
-                "Answer the following in a maximum of 800 characters output:"
+                "You are a waiter advising talking to your customers. Answer the following in a maximum of 500 characters output: "
                 + text
-                + ".Anwer the users question. Use information of the user's personality:"
+                # + ".Answer the users question. " + "the user is called" + str(current_speaker) + "Mention name if suitable. "
+                + "Use information of the user's personality: "
                 + str(df.to_string())
-                + "If available, you can also use the user's preference to customize the answer. The preferences are listed: "
-                + "User preferences" + str(preferences)
+                + "If available, you can also use the user's preference to customize your answer. The preferences are listed: "
+                + "User preferences"
+                + str(preferences)
         )
         stream = chat(
             model="gemma3:1b",
@@ -431,7 +477,7 @@ def close_session(chat_session_id, session_id):
             print(chunk_text, end="", flush=True)
             response_content += chunk_text
 
-        threading.Thread(target=speak, args=(response_content,), daemon=True).start()
+        threading.Thread(target=speak, args=(de_emojify(response_content),), daemon=True).start()
 
         # Send transcription and personality response via websocket if available
         ws = session.get("websocket")
@@ -442,7 +488,8 @@ def close_session(chat_session_id, session_id):
                 "language": session["language"],
             }
             ws.send(json.dumps(message))
-
+        session["face_stop_event"].set()
+        session["face_thread"].join()
         # TODO: Update user profile + send data to frontend2
         for client in clients:
             try:
@@ -457,7 +504,6 @@ def close_session(chat_session_id, session_id):
     # Stop the face recognition thread
     session["face_stop_event"].set()
     session["face_thread"].join()
-
     # Reset global current speaker when the session ends
     current_speaker = None
 
@@ -487,8 +533,7 @@ def summarize_text(previous_summary, new_messages):
 
 
 def update_user_profile(preferences_data):
-    """
-    Update the user record in the SQLite database for the current speaker.
+    """Update the user record in the SQLite database for the current speaker.
     Only the 'preferences' JSON column is updated based on the recognized speaker's name.
     If no speaker is recognized, the function does nothing.
     """
@@ -518,54 +563,39 @@ _PATTERNS = [
     ("ALLERGY_NUTS", [{"LOWER": "nuts"}]),
     ("ALLERGY_DAIRY", [{"LOWER": "dairy"}]),
     ("ALLERGY_GLUTEN", [{"LOWER": "gluten"}]),
-    ("ALLERGY_SHELLFISH", [{"LOWER": "shellfish"}])
+    ("ALLERGY_SHELLFISH", [{"LOWER": "shellfish"}]),
 ]
 for label, pattern in _PATTERNS:
     matcher.add(label, [pattern])
 
 
 def process_chat_history(chat_text):
-    """
-    Process the chat text using spaCy’s NLP pipeline to extract user preferences.
+    """Extract user preferences using a dictionary-based approach with hardcoded trigger words."""
+    trigger_words = {
+        "diet": {"vegan", "vegetarian", "pescatarian", "omnivore", "keto", "paleo"},
+        "allergies": {"nuts", "gluten", "dairy", "shellfish", "eggs", "soy"},
+        "food_preference": {"pizza", "pasta", "sushi", "burger", "salad", "steak"},
+        "drink_preference": {"coffee", "tea", "water", "juice", "soda", "beer", "wine"},
+        "hobbies": {"reading", "hiking", "gaming", "cooking", "traveling", "cycling"}
+    }
 
-    This implementation assumes that your spaCy model has been trained (or extended)
-    to recognize custom entity labels:
-      - "DIET" for dietary preferences (e.g., "omnivore", "vegan")
-      - "ALLERGY" for allergy mentions (e.g., "nuts", "gluten")
-      - "FOOD" for food items the user likes
-      - "DRINK" for beverage preferences
-      - "HOBBY" for hobbies the user enjoys
+    preferences = {
+        "diet": None,
+        "allergies": [],
+        "food_preference": [],
+        "drink_preference": [],
+        "hobbies": []
+    }
 
-    The function returns a dictionary with the extracted preferences, for example:
-      {
-        "diet": "omnivore",
-        "allergies": ["nuts"],
-        "food_preference": ["pizza", "pasta"],
-        "drink_preference": ["coffee", "water"],
-        "hobbies": ["reading", "hiking"]
-      }
-    """
-    doc = nlp(chat_text)
-    preferences = {}
+    words = chat_text.lower().split()
+    for word in words:
+        for category, triggers in trigger_words.items():
+            if word in triggers:
+                if category == "diet":
+                    preferences[category] = word
+                else:
+                    preferences[category].append(word)
 
-    # Iterate over recognized entities and group them by their label
-    for ent in doc.ents:
-        label = ent.label_
-        text = ent.text.strip().lower()
-        if label == "DIET":
-            # If multiple diets are mentioned, you might choose the first or combine them.
-            preferences["diet"] = text
-        elif label == "ALLERGY":
-            preferences.setdefault("allergies", []).append(text)
-        elif label == "FOOD":
-            preferences.setdefault("food_preference", []).append(text)
-        elif label == "DRINK":
-            preferences.setdefault("drink_preference", []).append(text)
-        elif label == "HOBBY":
-            preferences.setdefault("hobbies", []).append(text)
-
-    # Optionally, you might also inspect doc.cats (if a text categorizer is in your pipeline)
-    # to add more context-based preferences.
     print("[INFO] Extracted preferences:", preferences)
     return preferences
 
@@ -603,27 +633,21 @@ def store_memories(chat_session_id, chat_history):
             )
 
         # --- User Profile Update Section ---
-        conversation_text = " ".join(
-            msg.get("text", "").strip() for msg in chat_history if msg.get("text", "").strip()
-        )
+        conversation_text = " ".join(msg.get("text", "").strip() for msg in chat_history if msg.get("text", "").strip())
         preferences = process_chat_history(conversation_text)
         preferences_json = json.dumps(preferences)
 
         # If a recognized speaker is available, update by their name; else, use chat_session_id
         if current_speaker is not None and current_speaker != "Unknown":
             update_query = "UPDATE user SET preferences = ? WHERE name = ?"
-            c.execute(update_query, (preferences_json, current_speaker))
-        else:
-            update_query = "UPDATE user SET preferences = ? WHERE id = ?"
-            c.execute(update_query, (preferences_json, chat_session_id))
+            c.execute(update_query, (str(preferences_json), str(current_speaker)))
 
         conn.commit()
 
 
 @app.route("/chats/<chat_session_id>/set-memories", methods=["POST"])
 def set_memories(chat_session_id):
-    """
-    Receive chat messages, store them asynchronously, process the text with spaCy,
+    """Receive chat messages, store them asynchronously, process the text with spaCy,
     and update the user record in the SQLite database.
     """
     chat_history = request.get_json()

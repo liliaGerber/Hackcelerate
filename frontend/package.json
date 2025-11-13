@@ -13,6 +13,7 @@
     "@fortawesome/fontawesome-svg-core": "^6.5.2",
     "@fortawesome/free-solid-svg-icons": "^6.5.2",
     "@fortawesome/react-fontawesome": "^0.2.2",
+    "@tailwindcss/vite": "^4.0.15",
     "apexcharts": "^3.49.1",
     "prop-types": "^15.8.1",
     "react": "^18.2.0",
@@ -22,7 +23,8 @@
     "react-resizable": "^3.0.5",
     "react-router-dom": "^6.23.1",
     "react-spotify-auth": "^1.4.3",
-    "socket.io-client": "^4.7.5"
+    "socket.io-client": "^4.7.5",
+    "tailwindcss": "^4.0.15"
   },
   "devDependencies": {
     "@types/react": "^18.2.66",
